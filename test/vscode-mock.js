@@ -60,9 +60,27 @@ setTimeout(() => {
       }
       console.log(`report panel: ${posted.length} sections rendered as html, e.g.\n` + posted[3].html.split('\n').slice(0, 3).join('\n'));
       console.log('vscode notifications so far:', messages.length);
-      ext.deactivate();
-      console.log('VS CODE MOCK OK');
-      process.exit(0);
+
+      // A status line writes latest.json: the status bar updates without waiting for the 30s timer,
+      // and says how old the limits are when the last Claude Code reply was a while ago.
+      const fs = require('fs');
+      const t = Date.now();
+      const latest = { t, sid: 'x', f: 12, fr: t + 3600000, w: 34, wr: t + 3 * 86400000, lr: t - 2 * 3600000 };
+      const dir = process.env.PACR_HOME;
+      fs.writeFileSync(path.join(dir, 'latest.json.tmp-mock'), JSON.stringify(latest));
+      fs.renameSync(path.join(dir, 'latest.json.tmp-mock'), path.join(dir, 'latest.json'));
+      setTimeout(() => {
+        try {
+          console.log('status bar after latest.json changed:', statusItem.text);
+          assert.match(statusItem.text, / · 5h 12% · wk 34% · \$\(history\) 2h00m$/);
+          ext.deactivate();
+          console.log('VS CODE MOCK OK');
+          process.exit(0);
+        } catch (e) {
+          console.error(e);
+          process.exit(1);
+        }
+      }, 2500);
     }, 1500);
   } catch (e) {
     console.error(e);

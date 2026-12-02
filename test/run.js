@@ -290,7 +290,8 @@ test('limits: two sessions in the same window keep the highest %, a new window r
   assert.deepStrictEqual([m.f, m.w, m.sid], [2, 1, 'B']);
   assert.strictEqual(m.lr, now - 120000); // as fresh as A's reply
   assert.strictEqual(S.merge(b, a, now).f, 2);
-  assert.strictEqual(S.merge(m, { ...b, f: 5 }, now).f, 5); // still goes up
+  assert.strictEqual(S.merge(m, { ...b, f: 5, lr: now - 60000 }, now).f, 5); // still goes up
+  assert.strictEqual(S.merge(m, { ...b, f: 5 }, now).f, 2); // ...but not from a reply minutes older than the saved one
   const next = { t: now, sid: 'B', f: 1, fr: fr + 5 * 3600000, w: 1, wr, lr: now };
   assert.strictEqual(S.merge(m, next, now).f, 1); // new window replaces
   assert.strictEqual(S.merge(next, m, now).f, 1); // ...and an older window can't come back
@@ -598,6 +599,121 @@ test('hooks install / off / uninstall keep other settings; pacr uninstall remove
   s = JSON.parse(fs.readFileSync(sp, 'utf8'));
   assert.deepStrictEqual(s.hooks, { PreToolUse: [own] });
   assert.match(run(['hooks', 'status']), /not installed/);
+});
+
+test('limits: after an account switch a much newer reply wins, even when lower or resetting earlier', () => {
+  const S = require('../src/snapshots');
+  const H = 3600000;
+  const wrOld = now + 9 * H; // old account's week resets in 9h
+  const wrNew = now + 5 * H; // new account's week resets earlier
+  const old = { t: now - H, sid: 'A', w: 67, wr: wrOld, lr: now - H };
+  let m = S.merge(old, { t: now, sid: 'B', w: 0, wr: wrNew, lr: now - 2 * 60000 }, now);
+  assert.deepStrictEqual([m.w, m.wr, m.wl], [0, wrNew, now - 2 * 60000]);
+  // Same reset time (another seat of the same org): the lower number still wins.
+  m = S.merge(old, { t: now, sid: 'B', w: 0, wr: wrOld, lr: now }, now);
+  assert.deepStrictEqual([m.w, m.wl], [0, now]);
+  // An idle session on the old account keeps sending 67 every refresh: it never comes back, not even with a later window.
+  assert.strictEqual(S.merge(m, { ...old, t: now + 30000 }, now + 30000).w, 0);
+  assert.strictEqual(S.merge(m, { ...old, wr: wrOld + 86400000, t: now + 30000 }, now + 30000).w, 0);
+  // A reply within a few minutes of the saved one: the usual rules (the max) until the new account replies again.
+  const quick = S.merge(old, { t: now, sid: 'B', w: 0, wr: wrOld, lr: old.lr + 60000 }, now);
+  assert.deepStrictEqual([quick.w, quick.wl], [67, old.lr]);
+  assert.strictEqual(S.merge(quick, { t: now, sid: 'B', w: 1, wr: wrOld, lr: old.lr + 6 * 60000 }, now).w, 1);
+  // Saved by pacr 0.3.2 (no wl, lr kept fresh by the new account's replies): heals within 5 minutes.
+  const legacy = { t: now, sid: 'B', w: 67, wr: wrOld, lr: now - 6 * 60000 };
+  assert.strictEqual(S.merge(legacy, { t: now, sid: 'B', w: 0, wr: wrOld, lr: now }, now).w, 0);
+  // Through the real status line: the new account's session (with a fresh reply in the logs) replaces 67%.
+  const ph = env.PACR_HOME;
+  const dir = path.join(home, '.claude', 'projects', '-home-dev-acct');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'acct-b.jsonl'), JSON.stringify({
+    type: 'assistant', sessionId: 'acct-b', cwd: '/home/dev/acct', timestamp: new Date(now - 30000).toISOString(),
+    message: { id: 'm_acct', role: 'assistant', model: 'claude-opus-4-8', usage: { input_tokens: 10, output_tokens: 10 } }, requestId: 'r_acct'
+  }) + '\n');
+  fs.writeFileSync(path.join(ph, 'latest.json'), JSON.stringify({ ...old, f: 40, fr: now + 2 * H }));
+  const roll = JSON.parse(fs.readFileSync(path.join(ph, 'rollup.json'), 'utf8'));
+  fs.writeFileSync(path.join(ph, 'rollup.json'), JSON.stringify({ ...roll, updated: 0 })); // rescan the logs now
+  const sl = JSON.stringify({
+    session_id: 'acct-b', model: { id: 'claude-opus-4-8', display_name: 'Opus' }, workspace: { current_dir: '/home/dev/acct' },
+    rate_limits: { five_hour: { used_percentage: 3, resets_at: Math.floor((now + 4 * H) / 1000) }, seven_day: { used_percentage: 0, resets_at: Math.floor(wrNew / 1000) } }
+  });
+  assert.match(run(['statusline'], sl).replace(/\x1b\[[0-9;]*m/g, ''), /5h .* 3% resets .*week .* 0% resets/);
+  const saved = JSON.parse(fs.readFileSync(path.join(ph, 'latest.json'), 'utf8'));
+  assert.deepStrictEqual([saved.f, saved.w, saved.wr], [3, 0, Math.floor(wrNew / 1000) * 1000]);
+});
+
+test('estimate: another account starts over instead of adding its tokens to the old %', () => {
+  const E = require('../src/estimate');
+  const S = require('../src/snapshots');
+  const L = require('../src/logs');
+  const ph = env.PACR_HOME;
+  const wrOld = now + 9 * 3600000;
+  const wrNew = now + 5 * 3600000;
+  const roll = { b: { [Math.floor(now / L.BUCKET)]: [0, 0, 5000000] }, s: {} }; // 5M weighted tokens since the step
+  const save = () => fs.writeFileSync(path.join(ph, 'estimate.json'), JSON.stringify({
+    v: 2, backfilled: 1, w: { win: S.winId(wrOld), r: wrOld, n: 67, at: now - 60000, tok: 0, rates: [100000], hist: [] }
+  }));
+  const savedW = () => JSON.parse(fs.readFileSync(path.join(ph, 'estimate.json'), 'utf8')).w;
+  save();
+  assert.strictEqual(E.forSnap({ w: 67, wr: wrOld }, roll, now, false).w.shown, 68); // the old account: 67 + tokens → ~68%
+  assert.strictEqual(E.forSnap({ w: 0, wr: wrOld }, roll, now, true).w, null); // same reset, lower %: no estimate from 67
+  let st = savedW();
+  assert.deepStrictEqual([st.n, st.at, st.rates, st.hist], [0, null, [], [100000]]);
+  save();
+  E.forSnap({ w: 0, wr: wrNew }, roll, now, true); // earlier reset
+  st = savedW();
+  assert.deepStrictEqual([st.win, st.n, st.at, st.hist], [S.winId(wrNew), 0, null, [100000]]);
+});
+
+test('snapshot log: idle sessions refreshing their status line add no lines', () => {
+  const S = require('../src/snapshots');
+  const ph = env.PACR_HOME;
+  const logp = path.join(ph, 'snapshots.jsonl');
+  const count = () => fs.readFileSync(logp, 'utf8').split('\n').filter(Boolean).length;
+  fs.rmSync(path.join(ph, 'latest.json'), { force: true });
+  fs.rmSync(path.join(ph, 'snap-state.json'), { force: true });
+  const base = { f: 10, fr: now + 3600000, w: 20, wr: now + 3 * 86400000, c: 30 };
+  const before = count();
+  S.record({ t: now, sid: 'idle-a', usd: 1, ...base });        // first line
+  S.record({ t: now + 1000, sid: 'idle-b', usd: 2, ...base }); // a new session
+  for (let i = 1; i <= 8; i++) {                              // both refresh every 5s, nothing changes
+    S.record({ t: now + 1000 + i * 5000, sid: 'idle-a', usd: 1, ...base });
+    S.record({ t: now + 1100 + i * 5000, sid: 'idle-b', usd: 2, ...base });
+  }
+  assert.strictEqual(count() - before, 2);
+  S.record({ t: now + 50000, sid: 'idle-b', usd: 2, ...base, f: 11 });   // the % moved
+  S.record({ t: now + 62000, sid: 'idle-a', usd: 1.5, ...base, f: 11 }); // its own cost changed, last line over a minute ago
+  S.record({ t: now + 70000, sid: 'idle-a', usd: 1.7, ...base, f: 11 }); // changed again within its minute
+  assert.strictEqual(count() - before, 4);
+});
+
+test('snapshot log: pruned about once a day, not on every append; stale temp files removed', () => {
+  const { pruneJSONL, removeStaleTmp } = require('../src/store');
+  const DAY = 86400000;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pacr-prune-'));
+  const p = path.join(dir, 'log.jsonl');
+  const line = (t) => JSON.stringify({ t, pad: 'x'.repeat(200) });
+  const recent = [];
+  for (let i = 0; i < 200; i++) recent.push(line(now - 10 * DAY + i * 60000));
+  const past = new Date('2020-01-01');
+  const rewritten = (lines) => {
+    fs.writeFileSync(p, lines.join('\n') + '\n');
+    fs.utimesSync(p, past, past);
+    pruneJSONL(p, 't', 30 * DAY, 1024, now);
+    return fs.statSync(p).mtimeMs !== past.getTime();
+  };
+  assert.strictEqual(rewritten(recent), false); // over maxBytes but nothing old
+  assert.strictEqual(rewritten([line(now - 30 * DAY - 3600000), ...recent]), false); // less than a day past the cutoff
+  assert.strictEqual(rewritten(['not json', line(now - 32 * DAY), line(now - 31.5 * DAY), ...recent]), true);
+  assert.strictEqual(fs.readFileSync(p, 'utf8'), recent.join('\n') + '\n'); // the rest kept byte for byte
+  const stale = path.join(dir, 'latest.json.1.2.tmp');
+  const fresh = path.join(dir, 'rollup.json.3.4.tmp');
+  fs.writeFileSync(stale, 'x');
+  fs.utimesSync(stale, past, past);
+  fs.writeFileSync(fresh, 'x');
+  removeStaleTmp(dir, now - 3600000);
+  assert.deepStrictEqual([fs.existsSync(stale), fs.existsSync(fresh), fs.existsSync(p)], [false, true, true]);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 console.log(`\n${pass} passed${process.exitCode ? ', some FAILED' : ''}`);

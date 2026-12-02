@@ -17,7 +17,7 @@ Works whether you use Claude Code in the integrated terminal or in the Claude Co
 
 ## Limit percentages
 
-Token counts work on their own. The 5-hour and weekly **percentages** come from Claude Code's status line, so install the CLI once and add it:
+Token counts work on their own. The 5-hour and weekly **percentages** come from Claude Code's status line, so they change only when a Claude Code session in a terminal replies (the status bar updates right then). When the last reply was 15 minutes ago or more, the status bar shows how old they are. Install the CLI once and add it:
 
 ```
 npm install -g github:byadityaraj/pacr

@@ -75,18 +75,68 @@ function readJSONLTail(p, bytes, filter) {
   }
 }
 
-// Keep a JSONL file from growing forever: drop entries older than maxAgeMs.
-function pruneJSONL(p, tsKey, maxAgeMs, maxBytes = 4 * 1024 * 1024) {
+// Timestamp of one JSONL line, or null when it isn't valid JSON.
+function lineTs(buf, from, to, tsKey) {
+  try { const v = JSON.parse(buf.toString('utf8', from, to))[tsKey]; return typeof v === 'number' ? v : null; } catch { return null; }
+}
+
+// Keep a JSONL file from growing forever: drop entries older than maxAgeMs. Lines are appended in
+// time order, so the oldest is first: nothing happens until it is a day past the cutoff (checked
+// from the first line only), so the file is rewritten about once a day, not on every append.
+function pruneJSONL(p, tsKey, maxAgeMs, maxBytes = 4 * 1024 * 1024, now = Date.now()) {
+  const SLACK_MS = 86400000;
   let size = 0;
   try { size = fs.statSync(p).size; } catch { return; }
   if (size < maxBytes) return;
-  const cutoff = Date.now() - maxAgeMs;
-  const keep = readJSONL(p, (o) => (o[tsKey] || 0) >= cutoff);
+  const cutoff = now - maxAgeMs;
+  let fd;
+  try {
+    fd = fs.openSync(p, 'r');
+    const head = Buffer.alloc(Math.min(size, 64 * 1024));
+    const n = fs.readSync(fd, head, 0, head.length, 0);
+    const nl = head.indexOf(10);
+    const first = nl === -1 || nl >= n ? null : lineTs(head, 0, nl, tsKey);
+    if (first != null && first >= cutoff - SLACK_MS) return;
+  } catch { return; } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch { /* ignore */ }
+  }
   const tmp = `${p}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(tmp, keep.map((o) => JSON.stringify(o)).join('\n') + (keep.length ? '\n' : ''));
+    const buf = fs.readFileSync(p);
+    // Old (and broken) lines up to the first one inside the cutoff go; the rest is copied as is.
+    let off = 0;
+    while (off < buf.length) {
+      const nl = buf.indexOf(10, off);
+      const end = nl === -1 ? buf.length : nl;
+      const ts = lineTs(buf, off, end, tsKey);
+      if (ts != null && ts >= cutoff) break;
+      off = end + 1;
+    }
+    if (off === 0) return;
+    fs.writeFileSync(tmp, buf.subarray(Math.min(off, buf.length)));
+    // Lines another status line appended meanwhile.
+    const grown = fs.statSync(p).size;
+    if (grown > buf.length) {
+      const extra = Buffer.alloc(grown - buf.length);
+      const fd2 = fs.openSync(p, 'r');
+      try { fs.readSync(fd2, extra, 0, extra.length, buf.length); } finally { fs.closeSync(fd2); }
+      fs.appendFileSync(tmp, extra);
+    }
     fs.renameSync(tmp, p);
-  } catch { /* ignore */ }
+  } catch {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
 }
 
-module.exports = { readJSON, writeJSON, appendJSONL, readJSONL, readJSONLTail, pruneJSONL };
+// Temp files from writeJSON / pruneJSONL whose run was stopped before the rename.
+function removeStaleTmp(dir, olderThan) {
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    if (!name.endsWith('.tmp')) continue;
+    const p = path.join(dir, name);
+    try { if (fs.statSync(p).mtimeMs < olderThan) fs.unlinkSync(p); } catch { /* ignore */ }
+  }
+}
+
+module.exports = { readJSON, writeJSON, appendJSONL, readJSONL, readJSONLTail, pruneJSONL, removeStaleTmp };

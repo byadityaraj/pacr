@@ -81,7 +81,12 @@ function forSnap(snap, roll, now, update = false) {
     if (update && prev && prev.win === winId(resetAt) && raw > prev.n) roll = logs.updateRollup({ minIntervalMs: 0, now });
     const tok = windowTokens(roll, key, resetAt, now);
     if (update) {
-      const next = observe(all[key], raw, resetAt, tok, now);
+      // The merged % only goes back (lower in the same window, or an earlier window) when a much
+      // newer reply replaced it (snapshots.merge): another account. Start over with its own steps;
+      // earlier windows stay as history.
+      let st = all[key];
+      if (st && (st.win === winId(resetAt) ? raw < st.n : resetAt < st.r)) st = { ...st, win: null, r: null };
+      const next = observe(st, raw, resetAt, tok, now);
       if (next !== all[key]) { all[key] = next; changed = true; }
     }
     out[key] = estimate(all[key], raw, resetAt, tok);

@@ -1,17 +1,22 @@
 'use strict';
 // pacr for VS Code: status bar usage, report panel and alerts.
 // Uses the same local data as the pacr CLI (~/.claude/projects and ~/.pacr).
+const fs = require('fs');
 const vscode = require('vscode');
 const tp = require('./src');
 
 let item;
 let timer;
 let panel;
+let watcher;
+let watchTimer;
+let lastRefresh = 0;
 
 function cfg() { return vscode.workspace.getConfiguration('pacr'); }
 const { fmtTok, fmtDur, fmtHM, fmtPct } = tp.util;
 // Claude Code's whole-number %, or pacr's decimal estimate rounded like claude.ai ("~3%").
 const pct = (raw, e) => (e && e.approx ? `~${e.shown}%` : fmtPct(raw));
+const STALE_MS = 15 * 60000;
 
 function statusText(st) {
   const parts = [`$(pulse) ${fmtTok(st.tokens.hour)}/h`, `${fmtTok(st.tokens.today)} today`];
@@ -20,6 +25,8 @@ function statusText(st) {
   if (cfg().get('showLimits') && s) {
     if (s.f != null) parts.push(`5h ${pct(s.f, st.est && st.est.f)}`);
     if (s.w != null) parts.push(`wk ${pct(s.w, st.est && st.est.w)}`);
+    // Limits only change when a Claude Code session in a terminal replies: say how old they are.
+    if ((s.f != null || s.w != null) && st.snapAgeMs != null && st.snapAgeMs >= STALE_MS) parts.push(`$(history) ${fmtDur(st.snapAgeMs)}`);
   }
   if (st.burn && st.burn.willHit && s && s.f >= 50) parts.push(`$(warning) ~${fmtDur(st.burn.minsToFull * 60000)}`);
   return parts.join(' · ');
@@ -52,6 +59,7 @@ function tooltip(st) {
 }
 
 function refresh() {
+  lastRefresh = Date.now();
   let st;
   try {
     st = tp.state.getState({ minScanIntervalMs: 5000 });
@@ -165,6 +173,20 @@ function start() {
   timer = setInterval(refresh, secs * 1000);
 }
 
+// The status line writes ~/.pacr/latest.json after each Claude Code reply: update right away
+// instead of waiting for the timer. Watch the folder, since the file is replaced by a rename.
+function watchLatest() {
+  try {
+    watcher = fs.watch(tp.paths.dataDir(), (ev, name) => {
+      if (!name || !String(name).startsWith('latest.json')) return; // the timer covers platforms without names
+      if (watchTimer) return;
+      const wait = Math.max(300, 2000 - (Date.now() - lastRefresh));
+      watchTimer = setTimeout(() => { watchTimer = undefined; refresh(); }, wait);
+    });
+    watcher.on('error', () => { try { watcher.close(); } catch { /* ignore */ } watcher = undefined; });
+  } catch { watcher = undefined; } // the timer still refreshes
+}
+
 function activate(context) {
   ctxRef = context;
   const align = cfg().get('alignment') === 'left' ? vscode.StatusBarAlignment.Left : vscode.StatusBarAlignment.Right;
@@ -178,12 +200,20 @@ function activate(context) {
     vscode.commands.registerCommand('pacr.showReport', showReport),
     vscode.commands.registerCommand('pacr.refresh', () => { refresh(); vscode.window.setStatusBarMessage('pacr refreshed', 2000); }),
     vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration('pacr')) { start(); refresh(); } }),
-    { dispose: () => timer && clearInterval(timer) }
+    { dispose: stop }
   );
   setTimeout(refresh, 500);
   start();
+  watchLatest();
 }
 
-function deactivate() { if (timer) clearInterval(timer); }
+function stop() {
+  if (timer) clearInterval(timer);
+  if (watchTimer) clearTimeout(watchTimer);
+  if (watcher) try { watcher.close(); } catch { /* ignore */ }
+  timer = watchTimer = watcher = undefined;
+}
+
+function deactivate() { stop(); }
 
 module.exports = { activate, deactivate };
