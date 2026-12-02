@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.3 — 2026-12-03
+
+### Fixed
+- After switching accounts (`/login`), the weekly limit kept showing the old account's % (and `~68%` from the decimal estimate) until the old account's week reset. pacr kept the highest % any session reported in a window and ignored a window that resets earlier, which only holds for one account. A reply more than 5 minutes newer than the one behind the saved number now replaces it, even when it's lower or resets earlier, and the decimal estimate starts over for the new account. An idle session still showing the old account's numbers can't bring them back.
+- The status line could take over a second: once `~/.pacr/snapshots.jsonl` passed 4 MB, every new line rewrote the whole file. It's now rewritten about once a day, and only when it has lines older than 120 days. Several open sessions also logged a line on almost every refresh; an idle session now adds nothing. Temp files left by runs stopped mid-write are removed once a day.
+
+### Changed
+- VS Code: the status bar updates as soon as a Claude Code reply brings new limit numbers, instead of on the next 30-second refresh. When the last reply was 15 minutes ago or more, it shows how old the limits are (`$(history) 2h00m`).
+
 ## 0.3.2 — 2026-11-05
 
 ### Fixed
